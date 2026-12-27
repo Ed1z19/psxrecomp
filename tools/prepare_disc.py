@@ -105,6 +105,8 @@ class PrepareConfig:
     serial: str = ""
     known: list[KnownImage] = field(default_factory=list)
     skip_hash_check: bool = False
+    # (entry_pc, load_address, text_size); checks a boot EXE under another name
+    expected_exe: tuple[int, int, int] | None = None
 
 
 def file_hashes(path: Path) -> tuple[str, str, int]:
@@ -240,6 +242,16 @@ def load_config(project_root: Path, config_path: Path | None, out_dir_cli: str |
                 )
             )
 
+    expected_exe = None
+    try:
+        expected_exe = (
+            int(str(game["entry_pc"]), 0),
+            int(str(game["load_address"]), 0),
+            int(str(game["text_size"]), 0),
+        )
+    except (KeyError, ValueError):
+        pass  # only needed for a disc whose boot EXE has another name
+
     return PrepareConfig(
         project_root=project_root,
         out_dir=out_dir.resolve(),
@@ -249,6 +261,7 @@ def load_config(project_root: Path, config_path: Path | None, out_dir_cli: str |
         serial=str(game.get("id") or ""),
         known=known,
         skip_hash_check=skip_hash,
+        expected_exe=expected_exe,
     )
 
 
@@ -390,8 +403,46 @@ def parse_root_entries(root: bytes) -> dict[str, tuple[int, int]]:
     return entries
 
 
+def system_cnf_boot_name(cnf: bytes) -> str | None:
+    """Root-directory file named by the SYSTEM.CNF BOOT line, or None."""
+    m = re.search(
+        r"^\s*BOOT\s*=\s*cdrom:\\*([^\\/;\s]+)",
+        cnf.decode("ascii", "replace"),
+        re.IGNORECASE | re.MULTILINE,
+    )
+    return m.group(1).upper() if m else None
+
+
+def check_renamed_boot_exe(
+    name: str, exe: bytes, expected: tuple[int, int, int] | None
+) -> None:
+    """Refuse a renamed boot EXE whose layout is not the configured game's.
+
+    ``expected`` is (entry_pc, load_address, text_size) from game.toml. The
+    seeds and overlay ranges are only valid for that layout. The code itself
+    may differ: it is recompiled from this disc.
+    """
+    if exe[:8] != b"PS-X EXE" or len(exe) < 0x20:
+        raise SystemExit(f"{name} is not a PS-X EXE")
+    if expected is None:
+        raise SystemExit(
+            f"disc boots {name}, but game.toml has no entry_pc / load_address / "
+            "text_size to check it against"
+        )
+    pc0, _gp, load, size = struct.unpack_from("<4I", exe, 0x10)
+    if (pc0, load, size) != expected:
+        raise SystemExit(
+            f"disc boots {name} (pc={pc0:#x} load={load:#x} size={size:#x}), "
+            "which is not this game's executable "
+            f"(pc={expected[0]:#x} load={expected[1]:#x} size={expected[2]:#x})"
+        )
+
+
 def extract_via(
-    read_user, data: bytes, boot_exe: str
+    read_user,
+    data: bytes,
+    boot_exe: str,
+    expected_exe: tuple[int, int, int] | None = None,
 ) -> tuple[dict[str, tuple[int, int]], dict[str, bytes]]:
     pvd = read_user(data, 16)
     if pvd[1:6] != b"CD001":
@@ -420,10 +471,9 @@ def extract_via(
             f"{boot_exe} fallback boot path"
         )
         needed = [boot_exe]
-    for need in needed:
-        if need not in entries:
-            raise SystemExit(f"missing {need} on disc (found {sorted(entries)[:20]})")
-        extent, size = entries[need]
+
+    def read_file(name: str) -> bytes:
+        extent, size = entries[name]
         out = bytearray()
         rem, lba = size, extent
         while rem > 0:
@@ -432,7 +482,20 @@ def extract_via(
             out += sector[:take]
             rem -= take
             lba += 1
-        files[need] = bytes(out)
+        return bytes(out)
+
+    for need in needed:
+        source = need
+        if need not in entries and need == boot_exe:
+            # A fan translation may rename the boot EXE. Follow SYSTEM.CNF, as
+            # the BIOS does, and stage the file under the configured name.
+            source = system_cnf_boot_name(files.get("SYSTEM.CNF", b"")) or need
+        if source not in entries:
+            raise SystemExit(f"missing {need} on disc (found {sorted(entries)[:20]})")
+        files[need] = read_file(source)
+        if source != need:
+            check_renamed_boot_exe(source, files[need], expected_exe)
+            print(f"  SYSTEM.CNF boots {source}; staging it as {need}")
     if files[boot_exe][:8] != b"PS-X EXE":
         raise SystemExit(f"{boot_exe} is not a PS-X EXE")
     return entries, files
@@ -593,7 +656,7 @@ def main() -> int:
     if cue_src is not None and len(cue_bins) > 1 and kind == "bin2352":
         print(f"  preserving multi-track Redump set ({len(cue_bins)} files)")
         bin_data = src.read_bytes()
-        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe)
+        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe, cfg.expected_exe)
         print(f"  root entries: {sorted(entries)[:24]}")
         pc0 = struct.unpack_from("<I", files[cfg.boot_exe], 0x10)[0]
         print(f"  {cfg.boot_exe} PC0={pc0:#010x} ({len(files[cfg.boot_exe])} bytes)")
@@ -614,17 +677,17 @@ def main() -> int:
 
     if kind == "bin2352":
         bin_data = src.read_bytes()
-        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe)
+        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe, cfg.expected_exe)
     elif kind == "iso":
         iso_data = src.read_bytes()
-        entries, files = extract_via(read_user_iso, iso_data, cfg.boot_exe)
+        entries, files = extract_via(read_user_iso, iso_data, cfg.boot_exe, cfg.expected_exe)
         print(f"  converting {len(iso_data) // USER} sectors ISO -> MODE2/2352...")
         bin_data = iso_to_bin(iso_data)
-        extract_via(read_user_bin, bin_data, cfg.boot_exe)
+        extract_via(read_user_bin, bin_data, cfg.boot_exe, cfg.expected_exe)
     elif kind == "raw2448":
         print("  converting 2448 -> 2352...")
         bin_data = raw2448_to_bin(src)
-        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe)
+        entries, files = extract_via(read_user_bin, bin_data, cfg.boot_exe, cfg.expected_exe)
     else:
         print(f"unsupported kind {kind}", file=sys.stderr)
         return 1
